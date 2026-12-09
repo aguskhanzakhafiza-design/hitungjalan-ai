@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#10243a">
+<title>HITUNGJALAN AI</title>
+<style>
+:root{font-family:Arial,sans-serif;color:#15263b;background:#f2f5f9}
+*{box-sizing:border-box}body{margin:0}header{background:#10243a;color:white;padding:22px 18px}
+header h1{margin:0;font-size:25px;letter-spacing:.5px}header p{margin:7px 0 0;color:#c9d7e5;font-size:14px}
+main{max-width:900px;margin:auto;padding:16px}
+.notice{background:#fff7df;border:1px solid #f0d58b;padding:12px;border-radius:12px;font-size:13px;line-height:1.5;margin-bottom:14px}
+.panel{background:white;border-radius:16px;padding:15px;margin:14px 0;box-shadow:0 3px 14px #15263b10}
+h2{font-size:18px;margin:0 0 12px}
+video{width:100%;background:#101820;border-radius:12px;max-height:55vh;object-fit:contain}
+.controls{display:flex;gap:9px;flex-wrap:wrap;margin-top:12px}
+button{border:0;border-radius:10px;padding:12px 15px;font-weight:bold;font-size:14px;background:#1769aa;color:white}
+button.secondary{background:#e8eef5;color:#18324b}button.danger{background:#a83434}
+button:disabled{opacity:.45}
+.status{font-size:13px;color:#526579;margin-top:10px;line-height:1.5}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.card{background:#f3f7fb;border-radius:12px;padding:13px}
+.card span{display:block;color:#526579;font-size:13px}.card strong{display:block;font-size:27px;margin-top:5px}
+.total{background:#e7f3ff}.total strong{color:#075a9c}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;padding:9px;border-bottom:1px solid #e6ebf0}
+small{color:#607286}.footer{font-size:12px;color:#65778a;line-height:1.5;padding:8px 2px 25px}
+#overlay{display:none}
+@media(min-width:600px){.grid{grid-template-columns:repeat(4,1fr)}}
+</style>
+</head>
+<body>
+<header><h1>🚦 HITUNGJALAN AI</h1><p>Penghitung kendaraan otomatis melalui kamera</p></header>
+<main>
+<div class="notice"><b>Versi uji coba:</b> Aplikasi ini memproses video langsung di browser. Arahkan kamera ke jalan dari tempat yang aman dan stabil. Hasil AI bisa keliru; gunakan sebagai perkiraan, bukan data resmi.</div>
+<section class="panel">
+<h2>1. Kamera</h2>
+<video id="video" autoplay muted playsinline></video>
+<div class="controls">
+<button id="start">Aktifkan kamera & AI</button>
+<button id="pause" class="secondary" disabled>Jeda</button>
+<button id="stop" class="secondary" disabled>Matikan kamera</button>
+</div>
+<div id="status" class="status">Belum aktif. Tekan “Aktifkan kamera & AI”, lalu izinkan akses kamera.</div>
+</section>
+<section class="panel">
+<h2>2. Hasil hari ini <small id="date"></small></h2>
+<div class="grid">
+<div class="card total"><span>Total terhitung</span><strong id="total">0</strong></div>
+<div class="card"><span>Motor</span><strong id="motorcycle">0</strong></div>
+<div class="card"><span>Mobil</span><strong id="car">0</strong></div>
+<div class="card"><span>Bus</span><strong id="bus">0</strong></div>
+<div class="card"><span>Truk</span><strong id="truck">0</strong></div>
+</div>
+<div class="controls">
+<button id="csv" class="secondary">Unduh laporan CSV</button>
+<button id="reset" class="danger">Reset hitungan hari ini</button>
+</div>
+</section>
+<section class="panel">
+<h2>3. Cara kerja</h2>
+<p style="font-size:14px;line-height:1.6;margin-bottom:0">AI mendeteksi motor, mobil, bus, dan truk. Sistem mencoba mengikuti posisi objek dan menambah hitungan saat kendaraan melewati garis hitung di tengah gambar. Kendaraan yang sama dapat terhitung ulang jika pelacakan terputus, jadi uji dahulu pada kondisi kamera Anda.</p>
+</section>
+<div class="footer">Privasi: pemrosesan dilakukan di perangkat/browser; video tidak dikirim ke server oleh kode aplikasi ini. Model AI dan pustaka dimuat dari internet. Untuk penggunaan kamera, halaman harus dibuka melalui alamat HTTPS (misalnya GitHub Pages) atau localhost.</div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const keys=['motorcycle','car','bus','truck'];
+const labels={motorcycle:'Motor',car:'Mobil',bus:'Bus',truck:'Truk'};
+const dayKey=()=>new Date().toLocaleDateString('sv-SE');
+let counts={},model=null,stream=null,running=false,loop=null,tracks=[],nextId=1,lastDetect=0;
+function loadCounts(){const saved=JSON.parse(localStorage.getItem('hjai-'+dayKey())||'{}');counts={motorcycle:saved.motorcycle||0,car:saved.car||0,bus:saved.bus||0,truck:saved.truck||0};render()}
+function save(){localStorage.setItem('hjai-'+dayKey(),JSON.stringify(counts));render()}
+function render(){keys.forEach(k=>$(k).textContent=counts[k]||0);$('total').textContent=keys.reduce((s,k)=>s+(counts[k]||0),0);$('date').textContent='— '+dayKey()}
+function setStatus(t){$('status').textContent=t}
+function center(p){return{x:p.bbox[0]+p.bbox[2]/2,y:p.bbox[1]+p.bbox[3]/2}}
+function process(preds){
+ const v=$('video'),w=v.videoWidth,h=v.videoHeight;if(!w||!h)return;
+ const now=Date.now(),valid=preds.filter(p=>keys.includes(p.class)&&p.score>.55).map(p=>({...p,c:center(p)}));
+ // Greedy nearest-neighbour matching between detections and recent tracks.
+ const used=new Set();
+ valid.forEach(p=>{
+   let best=-1,bestD=Infinity;
+   tracks.forEach((t,i)=>{if(used.has(i)||t.cls!==p.class||now-t.time>1300)return;
+     const d=Math.hypot(t.x-p.c.x,t.y-p.c.y);
+     if(d<Math.max(65,Math.min(w,h)*.13)&&d<bestD){best=i;bestD=d}
+   });
+   const line=h*.52;
+   if(best>=0){
+     used.add(best);const t=tracks[best];
+     if(!t.counted && ((t.y<line&&p.c.y>=line)||(t.y>line&&p.c.y<=line))){counts[p.class]++;t.counted=true;save()}
+     t.x=p.c.x;t.y=p.c.y;t.time=now;
+   }else{
+     tracks.push({id:nextId++,cls:p.class,x:p.c.x,y:p.c.y,time:now,counted:false});
+   }
+ });
+ tracks=tracks.filter(t=>now-t.time<1500);
+}
+async function detect(){
+ if(!running)return;
+ if($('video').readyState>=2){
+   try{const preds=await model.detect($('video'));process(preds);setStatus('AI aktif. Kendaraan yang melewati garis tengah gambar akan dihitung. Pastikan kamera tidak bergerak.')}
+   catch(e){setStatus('Deteksi mengalami kendala: '+e.message)}
+ }
+ if(running)loop=setTimeout(detect,450);
+}
+async function start(){
+ $('start').disabled=true;setStatus('Memuat model AI… pastikan internet aktif.');
+ try{
+   if(!model){await tf.ready();model=await cocoSsd.load({base:'lite_mobilenet_v2'})}
+   stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+   $('video').srcObject=stream;await $('video').play();
+   running=true;tracks=[];$('pause').disabled=false;$('stop').disabled=false;$('pause').textContent='Jeda';
+   setStatus('Kamera aktif. Menyiapkan deteksi…');detect();
+ }catch(e){setStatus('Tidak bisa memulai: '+e.message+'. Pastikan memakai HTTPS, internet aktif, dan izin kamera diberikan.');$('start').disabled=false}
+}
+function pause(){running=!running;if(running){$('pause').textContent='Jeda';detect()}else{$('pause').textContent='Lanjut';clearTimeout(loop);setStatus('Deteksi dijeda. Kamera masih menyala.')}}
+function stop(){running=false;clearTimeout(loop);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;$('video').srcObject=null;$('start').disabled=false;$('pause').disabled=true;$('stop').disabled=true;setStatus('Kamera dimatikan. Laporan hari ini tetap tersimpan.')}
+$('start').onclick=start;$('pause').onclick=pause;$('stop').onclick=stop;
+$('reset').onclick=()=>{if(confirm('Hapus semua hitungan hari ini?')){counts={motorcycle:0,car:0,bus:0,truck:0};save();tracks=[]}};
+$('csv').onclick=()=>{const rows=[['Tanggal','Jenis kendaraan','Jumlah'],...keys.map(k=>[dayKey(),labels[k],counts[k]||0]),[dayKey(),'TOTAL',keys.reduce((s,k)=>s+(counts[k]||0),0)]];const csv=rows.map(r=>r.join(';')).join('\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));a.download='laporan-hitungjalan-'+dayKey()+'.csv';a.click();URL.revokeObjectURL(a.href)};
+if(!navigator.mediaDevices?.getUserMedia){$('start').disabled=true;setStatus('Browser ini tidak mendukung akses kamera. Coba Chrome melalui HTTPS.')}
+loadCounts();
+</script>
+</body></html>
